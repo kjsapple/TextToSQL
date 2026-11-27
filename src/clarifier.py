@@ -1,0 +1,78 @@
+import os
+from typing import Literal
+from dotenv import load_dotenv
+from google import genai
+from google.genai import types
+from pydantic import BaseModel, Field
+
+load_dotenv()
+
+class SQLDecision(BaseModel):
+    action: Literal["clarify", "generate_sql", "out_of_scope"] = Field(
+        description="Choose 'clarify' if ambiguous, 'generate_sql' if clear, or 'out_of_scope' if unrelated to the database."
+    )
+    ambiguity_type: Literal["metric", "date_column", "categorical_value", "none"] = Field(
+        description="Category of ambiguity detected, or 'none' if clear."
+    )
+    clarification_question: str | None = Field(
+        description="One concise question with concrete options if action is 'clarify', else null."
+    )
+    sql: str | None = Field(
+        description="Valid PostgreSQL SELECT query if action is 'generate_sql', else null."
+    )
+
+SYSTEM_PROMPT = """You are a senior PostgreSQL analytics assistant.
+Inspect the retrieved schema and decide whether the user's request can be translated unambiguously into a single PostgreSQL SELECT query.
+
+Rules:
+1. Trigger action='clarify' ONLY for real ambiguity:
+   - Metric ambiguity (e.g., 'best customer' could mean total spend vs order count, or completed vs all orders).
+   - Date-column collision (e.g., 'orders in October' when both order_date and shipped_date exist).
+   - Unclear categorical mapping when multiple categories could match.
+2. When clarifying, ask ONE crisp question listing the exact options. Do NOT guess and generate SQL at the same time.
+3. If the user already answered a clarification, incorporate it and generate SQL.
+4. Only ever generate read-only PostgreSQL SELECT queries.
+"""
+
+def decide_action(user_question: str, schema_context: str, clarifications: list[str] | None = None) -> SQLDecision:
+    client = genai.Client() 
+
+    history_block = ""
+    if clarifications:
+        history_block = "\nUser Clarifications So Far:\n" + "\n".join(f"- {c}" for c in clarifications)
+
+    prompt = f"""Retrieved Database Schema:
+{schema_context}
+
+User Question: {user_question}
+{history_block}
+"""
+
+    response = client.models.generate_content(
+        model="gemini-3.8-flash",
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT,
+            response_mime_type="application/json",
+            response_json_schema=SQLDecision.model_json_schema(),
+            temperature=0.0,
+        ),
+    )
+    return SQLDecision.model_validate_json(response.text)
+
+
+if __name__ == "__main__":
+    # Quick smoke test with raw schema before we plug in pgvector RAG in Milestone 2
+    sample_schema = """
+    customers(customer_id, full_name, city, segment, signup_date)
+    orders(order_id, customer_id, order_date, shipped_date, status)
+    order_items(item_id, order_id, product_id, quantity, unit_price)
+    """
+
+    for q in [
+        "How many customers signed up in October 2026?",
+        "Show me October's best customer",
+    ]:
+        print(f"\nQuery: {q}")
+        decision = decide_action(q, sample_schema)
+        print(decision.model_dump_json(indent=2))
