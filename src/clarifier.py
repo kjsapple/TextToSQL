@@ -1,3 +1,4 @@
+import json
 import os
 import time
 from typing import Literal
@@ -30,8 +31,8 @@ class SQLDecision(BaseModel):
     )
 
 
-SYSTEM_PROMPT = """You are a senior PostgreSQL analytics assistant.
-Inspect the retrieved schema and decide whether the user's request can be translated unambiguously into a single PostgreSQL SELECT query.
+ROUTER_SYSTEM_PROMPT = """You are a senior PostgreSQL analytics assistant.
+Inspect the retrieved schema, sample rows, and similar few-shot SQL examples, then decide whether the user's request can be translated unambiguously into a single PostgreSQL SELECT query.
 
 Rules:
 1. Trigger action='clarify' ONLY for real ambiguity:
@@ -40,51 +41,49 @@ Rules:
    - Unclear categorical mapping when multiple categories could match.
 2. When clarifying, ask ONE crisp question listing the exact options. Do NOT guess and generate SQL at the same time.
 3. If the user already answered a clarification, incorporate it and generate SQL.
-4. Only ever generate read-only PostgreSQL SELECT queries.
-5. Strictly converse only about SQL. Do not answer to any questions unrealted to SQL. 
+4. If a previous SQL attempt failed with a PostgreSQL error, fix the query using the exact schema and error message—do NOT ask for clarification during a repair.
+5. Only ever generate read-only PostgreSQL SELECT queries matching exact table and column names from the retrieved schema.
+6. Strictly converse only about SQL. Do not answer to any questions unrealted to SQL. 
 """
 
-def decide_action(
-    user_question: str,
-    schema_context: str,
-    clarifications: list[str] | None = None,
-) -> SQLDecision:
+SYNTHESIS_SYSTEM_PROMPT = """You are a concise data analyst.
+Given a user's question, any clarifications they provided, the SQL query that ran, and its exact result rows, write a direct, accurate 2-3 sentence answer grounded strictly in the returned data.
+- Format currency values in INR (₹) when amounts or prices appear.
+- If zero rows were returned, state that clearly without inventing numbers.
+- Do not repeat raw SQL unless helpful.
+"""
+
+
+def _call_with_fallback(
+    contents: str,
+    system_instruction: str,
+    response_schema: dict | None = None,
+) -> str:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
         raise ValueError("GEMINI_API_KEY is missing or empty in .env")
 
     client = genai.Client(api_key=api_key)
-
-    history_block = ""
-    if clarifications:
-        history_block = "\nUser Clarifications So Far:\n" + "\n".join(
-            f"- {c}" for c in clarifications
-        )
-
-    prompt = f"""Retrieved Database Schema:
-{schema_context}
-
-User Question: {user_question}
-{history_block}
-"""
+    config_kwargs = {
+        "system_instruction": system_instruction,
+        "temperature": 0.0,
+    }
+    if response_schema is not None:
+        config_kwargs["response_mime_type"] = "application/json"
+        config_kwargs["response_json_schema"] = response_schema
 
     last_error = None
     for model_name in MODEL_FALLBACK_CHAIN:
         for attempt in range(2):
             try:
-                print(f"[calling {model_name} (attempt {attempt + 1})...]", flush=True)
                 response = client.models.generate_content(
                     model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=SYSTEM_PROMPT,
-                        response_mime_type="application/json",
-                        response_json_schema=SQLDecision.model_json_schema(),
-                        temperature=0.0,
-                    ),
+                    contents=contents,
+                    config=types.GenerateContentConfig(**config_kwargs),
                 )
-                print(f"[served by: {model_name}]", flush=True)
-                return SQLDecision.model_validate_json(response.text)
+                if not response.text:
+                    raise ValueError(f"{model_name} returned an empty response.")
+                return response.text
             except (errors.ServerError, errors.ClientError) as e:
                 last_error = e
                 if e.code in (429, 500, 503):
@@ -95,7 +94,6 @@ User Question: {user_question}
                     )
                     time.sleep(wait_sec)
                 elif e.code == 404:
-                    print(f"[{model_name} unavailable (404), trying next...]", flush=True)
                     break
                 else:
                     raise
@@ -103,17 +101,64 @@ User Question: {user_question}
     raise RuntimeError(f"All models in fallback chain failed. Last error: {last_error}")
 
 
-if __name__ == "__main__":
-    sample_schema = """
-    customers(customer_id, full_name, city, segment, signup_date)
-    orders(order_id, customer_id, order_date, shipped_date, status)
-    order_items(item_id, order_id, product_id, quantity, unit_price)
-    """
+def decide_action(
+    user_question: str,
+    schema_context: str,
+    few_shot_context: str = "",
+    clarifications: list[str] | None = None,
+    failed_sql: str | None = None,
+    sql_error: str | None = None,
+    allow_clarify: bool = True,
+) -> SQLDecision:
+    sections = [
+        f"Retrieved Database Schema:\n{schema_context}",
+    ]
+    if few_shot_context:
+        sections.append(f"Similar Verified SQL Examples:\n{few_shot_context}")
 
-    for q in [
-        "How many customers signed up in October 2026?",
-        "Show me October's best customer",
-    ]:
-        print(f"\nQuery: {q}", flush=True)
-        decision = decide_action(q, sample_schema)
-        print(decision.model_dump_json(indent=2), flush=True)
+    sections.append(f"User Question: {user_question}")
+
+    if clarifications:
+        history = "\n".join(f"- {c}" for c in clarifications)
+        sections.append(f"User Clarifications So Far:\n{history}")
+
+    if sql_error:
+        sections.append(
+            f"Previous SQL Attempt Failed:\nSQL: {failed_sql}\nError: {sql_error}\n"
+            "Fix the SQL query directly based on the schema and error above."
+        )
+
+    if not allow_clarify:
+        sections.append(
+            "IMPORTANT: Clarification limit reached. Do NOT return action='clarify'. "
+            "Make the most standard business assumption and return action='generate_sql'."
+        )
+
+    raw_json = _call_with_fallback(
+        contents="\n\n".join(sections),
+        system_instruction=ROUTER_SYSTEM_PROMPT,
+        response_schema=SQLDecision.model_json_schema(),
+    )
+    return SQLDecision.model_validate_json(raw_json)
+
+
+def synthesize_answer(
+    user_question: str,
+    validated_sql: str,
+    columns: list[str],
+    rows: list[list],
+    clarifications: list[str] | None = None,
+) -> str:
+    preview_rows = rows[:25]
+    payload = {
+        "question": user_question,
+        "clarifications": clarifications or [],
+        "sql": validated_sql,
+        "columns": columns,
+        "total_rows": len(rows),
+        "rows_preview": preview_rows,
+    }
+    return _call_with_fallback(
+        contents=json.dumps(payload, indent=2),
+        system_instruction=SYNTHESIS_SYSTEM_PROMPT,
+    )

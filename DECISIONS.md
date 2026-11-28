@@ -29,3 +29,8 @@
 - *Decision:* Parse LLM-generated SQL with `sqlglot` (`dialect="postgres"`) to enforce single-statement read-only ASTs, reject write nodes even inside CTEs, block `rag_meta` access, inject `LIMIT 100`, and apply a 5-second `statement_timeout`.
 - *Why:* Catches unsafe or unbounded queries deterministically before hitting Postgres, complementing the `sql_reader` DB role with fast failure feedback and protecting against runaway cross-joins.
 - *Trade-off:* Legitimate analytical queries exceeding 100 rows must specify an explicit `LIMIT`.
+
+## ADR-006: Bounded LangGraph state machine with `interrupt()` HITL and error self-correction
+- *Decision:* Orchestrate RAG retrieval, ambiguity detection, SQL execution, and answer synthesis in a 6-node LangGraph `StateGraph` using `MemorySaver` + `interrupt()` for clarification, capped at 2 clarification turns and 3 SQL repair retries.
+- *Why:* Native `interrupt()` pauses graph execution cleanly without ad-hoc loop state or re-running RAG retrieval on every clarification turn, and works identically across CLI, automated evaluation harnesses, and Streamlit. Hard loop caps guarantee deterministic termination and bounded API cost even on adversarial or underspecified inputs.
+- *Trade-off:* `MemorySaver` stores checkpoints in process RAM; multi-worker production deployment would swap it for `PostgresSaver` backed by the existing Postgres instance.
