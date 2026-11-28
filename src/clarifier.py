@@ -41,8 +41,8 @@ Rules:
 2. When clarifying, ask ONE crisp question listing the exact options. Do NOT guess and generate SQL at the same time.
 3. If the user already answered a clarification, incorporate it and generate SQL.
 4. Only ever generate read-only PostgreSQL SELECT queries.
+5. Strictly converse only about SQL. Do not answer to any questions unrealted to SQL. 
 """
-
 
 def decide_action(
     user_question: str,
