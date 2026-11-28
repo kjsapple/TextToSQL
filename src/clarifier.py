@@ -9,11 +9,45 @@ from pydantic import BaseModel, Field
 
 load_dotenv(override=True)
 
-MODEL_FALLBACK_CHAIN = [
-    "gemini-4-hydrogen",
-    "gemini-3.8-flash",
+SQL_MODEL_CHAIN = [
     "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
 ]
+
+FAST_MODEL_CHAIN = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+]
+
+# Only pass thinking_level to models that explicitly support it
+MODEL_THINKING_LEVEL = {
+    "gemini-3.5-flash-lite": "minimal",
+    "gemini-3.1-flash-lite": "minimal",
+    "gemini-4-hydrogen": "low",
+}
+
+REQUEST_TIMEOUT_MS = 15_000   # 15s hard cap per request
+COOLDOWN_SECONDS = 120        # Skip an overloaded model for 2 minutes
+
+_CLIENT: genai.Client | None = None
+_MODEL_COOLDOWN_UNTIL: dict[str, float] = {}
+
+
+def _get_client() -> genai.Client:
+    global _CLIENT
+    if _CLIENT is None:
+        api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        if not api_key:
+            raise ValueError("GEMINI_API_KEY is missing or empty in .env")
+        _CLIENT = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=REQUEST_TIMEOUT_MS),
+        )
+    return _CLIENT
 
 
 class SQLDecision(BaseModel):
@@ -43,7 +77,7 @@ Rules:
 3. If the user already answered a clarification, incorporate it and generate SQL.
 4. If a previous SQL attempt failed with a PostgreSQL error, fix the query using the exact schema and error message—do NOT ask for clarification during a repair.
 5. Only ever generate read-only PostgreSQL SELECT queries matching exact table and column names from the retrieved schema.
-6. Strictly converse only about SQL. Do not answer to any questions unrealted to SQL. 
+6. Strictly converse only about SQL. Do not answer to any questions unrealted to SQL.
 """
 
 SYNTHESIS_SYSTEM_PROMPT = """You are a concise data analyst.
@@ -54,49 +88,74 @@ Given a user's question, any clarifications they provided, the SQL query that ra
 """
 
 
+def _ordered_candidates(chain: list[str]) -> list[str]:
+    now = time.monotonic()
+    healthy = [m for m in chain if _MODEL_COOLDOWN_UNTIL.get(m, 0.0) <= now]
+    cooling = [m for m in chain if m not in healthy]
+    # Try healthy models first; only touch cooling ones if every model is in cooldown
+    return healthy + cooling
+
+
 def _call_with_fallback(
     contents: str,
     system_instruction: str,
     response_schema: dict | None = None,
+    models: list[str] | None = None,
 ) -> str:
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        raise ValueError("GEMINI_API_KEY is missing or empty in .env")
+    client = _get_client()
+    chain = models or SQL_MODEL_CHAIN
+    last_error: Exception | None = None
 
-    client = genai.Client(api_key=api_key)
-    config_kwargs = {
-        "system_instruction": system_instruction,
-        "temperature": 0.0,
-    }
-    if response_schema is not None:
-        config_kwargs["response_mime_type"] = "application/json"
-        config_kwargs["response_json_schema"] = response_schema
+    for model_name in _ordered_candidates(chain):
+        config_kwargs: dict = {
+            "system_instruction": system_instruction,
+            "temperature": 0.0,
+        }
+        if response_schema is not None:
+            config_kwargs["response_mime_type"] = "application/json"
+            config_kwargs["response_json_schema"] = response_schema
 
-    last_error = None
-    for model_name in MODEL_FALLBACK_CHAIN:
-        for attempt in range(2):
-            try:
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=contents,
-                    config=types.GenerateContentConfig(**config_kwargs),
+        thinking_level = MODEL_THINKING_LEVEL.get(model_name)
+        if thinking_level:
+            config_kwargs["thinking_config"] = types.ThinkingConfig(
+                thinking_level=thinking_level
+            )
+
+        start = time.perf_counter()
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=types.GenerateContentConfig(**config_kwargs),
+            )
+            if not response.text:
+                raise ValueError(f"{model_name} returned an empty response.")
+            elapsed_s = time.perf_counter() - start
+            print(f"[llm: {model_name} in {elapsed_s:.2f}s]", flush=True)
+            return response.text
+        except errors.APIError as e:
+            last_error = e
+            if e.code in (404, 429, 500, 503, 504):
+                is_daily = "PerDay" in str(e) or "per day" in str(e).lower()
+                cooldown = 3600 if is_daily else 65
+                _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + cooldown
+                reason = "daily quota exhausted" if is_daily else f"returned {e.code}"
+                print(
+                    f"[circuit-breaker: {model_name} {reason}, cooling down {cooldown}s -> failing over]",
+                    flush=True,
                 )
-                if not response.text:
-                    raise ValueError(f"{model_name} returned an empty response.")
-                return response.text
-            except (errors.ServerError, errors.ClientError) as e:
+                continue
+            raise
+        except Exception as e:
+            if isinstance(e, TimeoutError) or "timeout" in type(e).__name__.lower():
                 last_error = e
-                if e.code in (429, 500, 503):
-                    wait_sec = 2 * (attempt + 1)
-                    print(
-                        f"[{model_name} returned {e.code}, retrying in {wait_sec}s...]",
-                        flush=True,
-                    )
-                    time.sleep(wait_sec)
-                elif e.code == 404:
-                    break
-                else:
-                    raise
+                _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + COOLDOWN_SECONDS
+                print(
+                    f"[circuit-breaker: {model_name} timed out after {REQUEST_TIMEOUT_MS // 1000}s -> failing over]",
+                    flush=True,
+                )
+                continue
+            raise
 
     raise RuntimeError(f"All models in fallback chain failed. Last error: {last_error}")
 
@@ -110,9 +169,7 @@ def decide_action(
     sql_error: str | None = None,
     allow_clarify: bool = True,
 ) -> SQLDecision:
-    sections = [
-        f"Retrieved Database Schema:\n{schema_context}",
-    ]
+    sections = [f"Retrieved Database Schema:\n{schema_context}"]
     if few_shot_context:
         sections.append(f"Similar Verified SQL Examples:\n{few_shot_context}")
 
@@ -138,6 +195,7 @@ def decide_action(
         contents="\n\n".join(sections),
         system_instruction=ROUTER_SYSTEM_PROMPT,
         response_schema=SQLDecision.model_json_schema(),
+        models=SQL_MODEL_CHAIN,
     )
     return SQLDecision.model_validate_json(raw_json)
 
@@ -161,4 +219,5 @@ def synthesize_answer(
     return _call_with_fallback(
         contents=json.dumps(payload, indent=2),
         system_instruction=SYNTHESIS_SYSTEM_PROMPT,
+        models=FAST_MODEL_CHAIN,
     )

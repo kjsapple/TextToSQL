@@ -30,7 +30,20 @@
 - *Why:* Catches unsafe or unbounded queries deterministically before hitting Postgres, complementing the `sql_reader` DB role with fast failure feedback and protecting against runaway cross-joins.
 - *Trade-off:* Legitimate analytical queries exceeding 100 rows must specify an explicit `LIMIT`.
 
+
 ## ADR-006: Bounded LangGraph state machine with `interrupt()` HITL and error self-correction
 - *Decision:* Orchestrate RAG retrieval, ambiguity detection, SQL execution, and answer synthesis in a 6-node LangGraph `StateGraph` using `MemorySaver` + `interrupt()` for clarification, capped at 2 clarification turns and 3 SQL repair retries.
 - *Why:* Native `interrupt()` pauses graph execution cleanly without ad-hoc loop state or re-running RAG retrieval on every clarification turn, and works identically across CLI, automated evaluation harnesses, and Streamlit. Hard loop caps guarantee deterministic termination and bounded API cost even on adversarial or underspecified inputs.
 - *Trade-off:* `MemorySaver` stores checkpoints in process RAM; multi-worker production deployment would swap it for `PostgresSaver` backed by the existing Postgres instance.
+
+
+## ADR-007: Execution Accuracy (EX) and Clarification Trigger Rate over SQL string matching
+- **Decision:* Evaluate the pipeline on a 25-query benchmark comparing a naive full-schema baseline against the full RAG + Clarification pipeline using Execution Accuracy (normalized database result-set comparison), Clarification Trigger Rate, and False Clarification Rate.
+- *Why:* Equivalent SQL queries can differ in aliases, CTE structure, or join ordering, making exact string match misleading. Execution Accuracy verifies whether the user actually receives the right business data, while measuring Clarification Trigger Rate vs. False Clarification Rate ensures the engine catches real ambiguity without annoying users on clear prompts.
+- *Trade-off:* Automated evaluation uses scripted user replies for ambiguous prompts, which is deterministic and reproducible but does not capture messy multi-turn human phrasing.
+
+
+## ADR-008: Fail-fast HTTP timeouts and circuit-breaker failover for API contention
+- *Decision:* Enforce a 15-second HTTP timeout (`HttpOptions`), route lightweight answer synthesis directly to `gemini-3.5-flash-lite`, and add a 120-second in-memory circuit breaker that skips models returning `503`/`429` instead of sleeping and retrying on every LangGraph node.
+- *Why:* Observed repeated `503 UNAVAILABLE` traffic spikes and `429` free-tier rate limits during testing. Stateless retry loops compounded delays across multiple nodes (`generate` -> `clarify` -> `synthesize`) into 1–2 minute waits per query. Failing over immediately and cooling down congested models keeps latency predictable.
+- *Trade-off:* If every model in the Gemini chain hits quota simultaneously, requests still fail; adding a second provider (e.g., Groq free tier) as a final fallback would further harden availability.

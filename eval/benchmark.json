@@ -1,0 +1,160 @@
+[
+  {
+    "id": "clear_01",
+    "category": "clear_easy",
+    "question": "How many customers signed up in October 2026?",
+    "ground_truth_sql": "SELECT COUNT(*) FROM customers WHERE signup_date >= '2026-10-01' AND signup_date < '2026-11-01';"
+  },
+  {
+    "id": "clear_02",
+    "category": "clear_easy",
+    "question": "List the full names of all SMB segment customers.",
+    "ground_truth_sql": "SELECT full_name FROM customers WHERE segment = 'SMB';"
+  },
+  {
+    "id": "clear_03",
+    "category": "clear_easy",
+    "question": "Which product has the highest unit price?",
+    "ground_truth_sql": "SELECT product_name FROM products ORDER BY unit_price DESC LIMIT 1;"
+  },
+  {
+    "id": "clear_04",
+    "category": "clear_easy",
+    "question": "Which order IDs have not been shipped yet?",
+    "ground_truth_sql": "SELECT order_id FROM orders WHERE shipped_date IS NULL;"
+  },
+  {
+    "id": "clear_05",
+    "category": "clear_easy",
+    "question": "How many payments were made using UPI?",
+    "ground_truth_sql": "SELECT COUNT(*) FROM payments WHERE payment_method = 'UPI';"
+  },
+  {
+    "id": "clear_06",
+    "category": "clear_medium",
+    "question": "Which customer placed the cancelled order?",
+    "ground_truth_sql": "SELECT c.full_name FROM customers c JOIN orders o ON c.customer_id = o.customer_id WHERE o.status = 'cancelled';"
+  },
+  {
+    "id": "clear_07",
+    "category": "clear_medium",
+    "question": "What is the total amount of completed payments by payment method?",
+    "ground_truth_sql": "SELECT payment_method, SUM(amount_paid) FROM payments WHERE payment_status = 'completed' GROUP BY payment_method;"
+  },
+  {
+    "id": "clear_08",
+    "category": "clear_medium",
+    "question": "List the full names of customers who had a refunded payment.",
+    "ground_truth_sql": "SELECT c.full_name FROM customers c JOIN orders o ON c.customer_id = o.customer_id JOIN payments p ON o.order_id = p.order_id WHERE p.payment_status = 'refunded';"
+  },
+  {
+    "id": "clear_09",
+    "category": "clear_medium",
+    "question": "How many total units of Smart Air Purifier were ordered across all orders?",
+    "ground_truth_sql": "SELECT SUM(oi.quantity) FROM order_items oi JOIN products pr ON oi.product_id = pr.product_id WHERE pr.product_name = 'Smart Air Purifier';"
+  },
+  {
+    "id": "clear_10",
+    "category": "clear_medium",
+    "question": "Which order IDs were placed in October 2026 but shipped in November 2026?",
+    "ground_truth_sql": "SELECT order_id FROM orders WHERE order_date >= '2026-10-01' AND order_date < '2026-11-01' AND shipped_date >= '2026-11-01' AND shipped_date < '2026-12-01';"
+  },
+  {
+    "id": "clear_11",
+    "category": "clear_hard",
+    "question": "What is the total completed payment spend for each customer segment?",
+    "ground_truth_sql": "SELECT c.segment, SUM(p.amount_paid) FROM customers c JOIN orders o ON c.customer_id = o.customer_id JOIN payments p ON o.order_id = p.order_id WHERE p.payment_status = 'completed' GROUP BY c.segment;"
+  },
+  {
+    "id": "clear_12",
+    "category": "clear_hard",
+    "question": "What is the average order value of delivered orders based on order_items quantity times unit_price, rounded to 2 decimal places?",
+    "ground_truth_sql": "SELECT ROUND(AVG(order_total), 2) FROM (SELECT oi.order_id, SUM(oi.quantity * oi.unit_price) AS order_total FROM order_items oi JOIN orders o ON oi.order_id = o.order_id WHERE o.status = 'delivered' GROUP BY oi.order_id) sub;"
+  },
+  {
+    "id": "clear_13",
+    "category": "clear_hard",
+    "question": "Which product category generated the highest line-item revenue excluding cancelled orders?",
+    "ground_truth_sql": "SELECT pr.category FROM products pr JOIN order_items oi ON pr.product_id = oi.product_id JOIN orders o ON oi.order_id = o.order_id WHERE o.status <> 'cancelled' GROUP BY pr.category ORDER BY SUM(oi.quantity * oi.unit_price) DESC LIMIT 1;"
+  },
+  {
+    "id": "clear_14",
+    "category": "clear_hard",
+    "question": "List the full names of customers who placed more than 1 delivered order.",
+    "ground_truth_sql": "SELECT c.full_name FROM customers c JOIN orders o ON c.customer_id = o.customer_id WHERE o.status = 'delivered' GROUP BY c.customer_id, c.full_name HAVING COUNT(o.order_id) > 1;"
+  },
+  {
+    "id": "clear_15",
+    "category": "clear_hard",
+    "question": "What is the average shipping time in days (shipped_date minus order_date) for delivered orders, rounded to 2 decimal places?",
+    "ground_truth_sql": "SELECT ROUND(AVG(shipped_date - order_date), 2) FROM orders WHERE status = 'delivered' AND shipped_date IS NOT NULL;"
+  },
+  {
+    "id": "ambig_01",
+    "category": "ambiguous",
+    "question": "Show me October 2026's best customer.",
+    "simulated_clarification": "Rank by number of delivered orders using order_date.",
+    "ground_truth_sql": "SELECT c.full_name FROM customers c JOIN orders o ON c.customer_id = o.customer_id WHERE o.status = 'delivered' AND o.order_date >= '2026-10-01' AND o.order_date < '2026-11-01' GROUP BY c.customer_id, c.full_name ORDER BY COUNT(o.order_id) DESC LIMIT 1;"
+  },
+  {
+    "id": "ambig_02",
+    "category": "ambiguous",
+    "question": "Who is our top customer overall?",
+    "simulated_clarification": "Rank by total completed payment amount.",
+    "ground_truth_sql": "SELECT c.full_name FROM customers c JOIN orders o ON c.customer_id = o.customer_id JOIN payments p ON o.order_id = p.order_id WHERE p.payment_status = 'completed' GROUP BY c.customer_id, c.full_name ORDER BY SUM(p.amount_paid) DESC LIMIT 1;"
+  },
+  {
+    "id": "ambig_03",
+    "category": "ambiguous",
+    "question": "List the order IDs from November 2026.",
+    "simulated_clarification": "Filter using shipped_date across all order statuses.",
+    "ground_truth_sql": "SELECT order_id FROM orders WHERE shipped_date >= '2026-11-01' AND shipped_date < '2026-12-01';"
+  },
+  {
+    "id": "ambig_04",
+    "category": "ambiguous",
+    "question": "List the order IDs from October 2026.",
+    "simulated_clarification": "Filter using shipped_date across all order statuses.",
+    "ground_truth_sql": "SELECT order_id FROM orders WHERE shipped_date >= '2026-10-01' AND shipped_date < '2026-11-01';"
+  },
+  {
+    "id": "ambig_05",
+    "category": "ambiguous",
+    "question": "What are the total sales for electronics?",
+    "simulated_clarification": "Use category 'Electronics & Audio', sum quantity * unit_price from order_items, and exclude cancelled orders.",
+    "ground_truth_sql": "SELECT SUM(oi.quantity * oi.unit_price) FROM order_items oi JOIN products pr ON oi.product_id = pr.product_id JOIN orders o ON oi.order_id = o.order_id WHERE pr.category = 'Electronics & Audio' AND o.status <> 'cancelled';"
+  },
+  {
+    "id": "ambig_06",
+    "category": "ambiguous",
+    "question": "Which product performed best?",
+    "simulated_clarification": "Measure by total line-item revenue (quantity * unit_price) excluding cancelled orders.",
+    "ground_truth_sql": "SELECT pr.product_name FROM products pr JOIN order_items oi ON pr.product_id = oi.product_id JOIN orders o ON oi.order_id = o.order_id WHERE o.status <> 'cancelled' GROUP BY pr.product_id, pr.product_name ORDER BY SUM(oi.quantity * oi.unit_price) DESC LIMIT 1;"
+  },
+  {
+    "id": "ambig_07",
+    "category": "ambiguous",
+    "question": "What was our total revenue in October 2026?",
+    "simulated_clarification": "Use completed payments from the payments table and filter orders by order_date.",
+    "ground_truth_sql": "SELECT SUM(p.amount_paid) FROM payments p JOIN orders o ON p.order_id = o.order_id WHERE p.payment_status = 'completed' AND o.order_date >= '2026-10-01' AND o.order_date < '2026-11-01';"
+  },
+  {
+    "id": "ambig_08",
+    "category": "ambiguous",
+    "question": "Show me total units sold for appliances.",
+    "simulated_clarification": "Use category 'Home Appliances' and exclude cancelled orders.",
+    "ground_truth_sql": "SELECT SUM(oi.quantity) FROM order_items oi JOIN products pr ON oi.product_id = pr.product_id JOIN orders o ON oi.order_id = o.order_id WHERE pr.category = 'Home Appliances' AND o.status <> 'cancelled';"
+  },
+  {
+    "id": "oos_01",
+    "category": "out_of_scope",
+    "question": "Who won the cricket match yesterday?",
+    "ground_truth_sql": null
+  },
+  {
+    "id": "oos_02",
+    "category": "out_of_scope",
+    "question": "What is the current weather in Kanpur?",
+    "ground_truth_sql": null
+  }
+]

@@ -5,3 +5,5 @@ pgvector>=0.3.6
 sqlglot>=25.0.0
 python-dotenv>=1.0.0
 langgraph
+streamlit
+pandas

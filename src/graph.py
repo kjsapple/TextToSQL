@@ -34,6 +34,7 @@ class AgentState(TypedDict):
     sql_error: str | None
     retry_count: int
     final_answer: str
+    skip_synthesis: bool
 
 
 def _serialize_cell(value: Any) -> Any:
@@ -44,7 +45,7 @@ def _serialize_cell(value: Any) -> Any:
     return value
 
 
-def make_initial_state(question: str) -> AgentState:
+def make_initial_state(question: str, skip_synthesis: bool = False) -> AgentState:
     return {
         "question": question,
         "clarifications": [],
@@ -64,6 +65,7 @@ def make_initial_state(question: str) -> AgentState:
         "sql_error": None,
         "retry_count": 0,
         "final_answer": "",
+        "skip_synthesis": skip_synthesis,
     }
 
 
@@ -162,6 +164,9 @@ def synthesize_node(state: AgentState) -> dict:
                 f"Last error: {state['sql_error']}"
             )
         }
+    
+    if state.get("skip_synthesis"):
+        return {"final_answer": "[skipped during eval]"}
 
     if state["action"] != "generate_sql":
         return {
